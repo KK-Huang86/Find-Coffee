@@ -2,9 +2,10 @@ import logging
 import re
 import unicodedata
 import requests
-from datetime import date
 from typing import Union
+from zoneinfo import ZoneInfo
 from decouple import config
+from django.utils import timezone
 
 from line_bot.utils import parse_opening_hours
 
@@ -18,6 +19,8 @@ logger = logging.getLogger(__name__)
 
 class FlexMessageBuilder:
     WEEKDAYS = ['星期一', '星期二', '星期三', '星期四', '星期五', '星期六', '星期日']
+    # 「當天」一律以台灣時間判斷，不受伺服器時區（TIME_ZONE='UTC'）影響
+    LOCAL_TZ = ZoneInfo('Asia/Taipei')
     CLOSED_TEXTS = {'休息', '公休', 'Closed'}
     DEFAULT_PHOTO_URL = 'https://developers.line.biz/assets/images/services/bot-designer-icon.png'
     # 電話分機標記，標記之後的內容不併入撥號號碼
@@ -337,8 +340,8 @@ class FlexMessageBuilder:
             # 處理從 Google API 拉出來的 list 格式
             hours_d = parse_opening_hours(open_hours)
 
-        # 星期對應表
-        weekday_index = date.today().isoweekday() - 1  # 轉成 0～6
+        # 星期對應表：weekday() 0 = 星期一
+        weekday_index = timezone.now().astimezone(FlexMessageBuilder.LOCAL_TZ).weekday()
         today = FlexMessageBuilder.WEEKDAYS[weekday_index]
 
         if today in hours_d:
@@ -571,6 +574,14 @@ class FlexMessageBuilder:
                 'contents': []
             }
         }
+
+        # Nearby 摘要卡片還沒查過電話，「電話未提供」會誤導，整列不顯示
+        if info.get('is_summary'):
+            details_box = flex_message['body']['contents'][2]
+            details_box['contents'] = [
+                row for row in details_box['contents']
+                if row['contents'][0]['text'] != '📞 電話'
+            ]
 
         # 插入屬性標籤（在評分之後、詳細資訊之前）
         attribute_tags = FlexMessageBuilder._create_attribute_tags(info)

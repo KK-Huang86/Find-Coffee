@@ -1,3 +1,5 @@
+from datetime import datetime, timezone as dt_timezone
+
 import pytest
 from unittest.mock import MagicMock, patch
 
@@ -510,6 +512,11 @@ class TestCreateTagsBox:
 # FlexMessageBuilder.format_opening_hours
 
 
+def _taipei_noon_utc(year, month, day):
+    """台灣時間當天 12:00（UTC 04:00）；當天判斷改以 Asia/Taipei 計算（lazy-detail-nearby-new-api）"""
+    return datetime(year, month, day, 4, 0, tzinfo=dt_timezone.utc)
+
+
 class TestFormatOpeningHours:
     """測試 FlexMessageBuilder.format_opening_hours"""
 
@@ -523,40 +530,35 @@ class TestFormatOpeningHours:
         """dict 格式正確回傳今日營業時間"""
         # 星期一 = isoweekday 1，index 0
         hours_dict = {'星期一': '09:00 – 21:00', '星期二': '10:00 – 22:00'}
-        with patch('line_bot.builders.shop_flex_message.date') as mock_date:
-            mock_date.today.return_value.isoweekday.return_value = 1
+        with patch('line_bot.builders.shop_flex_message.timezone.now', return_value=_taipei_noon_utc(2026, 11, 30)):
             result = FlexMessageBuilder.format_opening_hours(hours_dict)
         assert result == '09:00 – 21:00'
 
     def test_handles_list_format(self):
         """list 格式（Google API 格式）正確解析並回傳今日營業時間"""
         hours_list = ['星期三: 08:00 – 20:00', '星期四: 09:00 – 21:00']
-        with patch('line_bot.builders.shop_flex_message.date') as mock_date:
-            mock_date.today.return_value.isoweekday.return_value = 3  # 星期三
+        with patch('line_bot.builders.shop_flex_message.timezone.now', return_value=_taipei_noon_utc(2026, 12, 2)):  # 星期三
             result = FlexMessageBuilder.format_opening_hours(hours_list)
         assert result == '08:00 – 20:00'
 
     def test_returns_closed_when_day_is_rest(self):
         """當天標記為休息時，回傳『今日休息』"""
         hours_dict = {'星期五': '休息'}
-        with patch('line_bot.builders.shop_flex_message.date') as mock_date:
-            mock_date.today.return_value.isoweekday.return_value = 5  # 星期五
+        with patch('line_bot.builders.shop_flex_message.timezone.now', return_value=_taipei_noon_utc(2026, 12, 4)):  # 星期五
             result = FlexMessageBuilder.format_opening_hours(hours_dict)
         assert result == '今日休息'
 
     def test_returns_closed_for_public_holiday_text(self):
         """公休文字也回傳『今日休息』"""
         hours_dict = {'星期六': '公休'}
-        with patch('line_bot.builders.shop_flex_message.date') as mock_date:
-            mock_date.today.return_value.isoweekday.return_value = 6  # 星期六
+        with patch('line_bot.builders.shop_flex_message.timezone.now', return_value=_taipei_noon_utc(2026, 12, 5)):  # 星期六
             result = FlexMessageBuilder.format_opening_hours(hours_dict)
         assert result == '今日休息'
 
     def test_returns_no_operation_when_day_missing(self):
         """今日不在資料中時，回傳『今日未營業』"""
         hours_dict = {'星期一': '09:00 – 21:00'}
-        with patch('line_bot.builders.shop_flex_message.date') as mock_date:
-            mock_date.today.return_value.isoweekday.return_value = 2  # 星期二（不在 dict 中）
+        with patch('line_bot.builders.shop_flex_message.timezone.now', return_value=_taipei_noon_utc(2026, 12, 1)):  # 星期二（不在 dict 中）
             result = FlexMessageBuilder.format_opening_hours(hours_dict)
         assert result == '今日未營業'
 
