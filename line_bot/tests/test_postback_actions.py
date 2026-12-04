@@ -125,6 +125,41 @@ class TestHandleViewDetail:
 
         mock_reply.assert_called_once_with(mock_api, 'test_token', info_d, True)
 
+    def test_summary_cafe_not_in_db_fetches_detail_and_creates(self):
+        """列表中以摘要呈現（DB 沒有）的店家被點選時：打一次 Detail、扣一次額度、建立 Cafe，回覆完整資料（lazy-detail-nearby-new-api）"""
+        user = UserFactory()
+        mock_api = MagicMock()
+        detail = {
+            'place_id': 'new_pid',
+            'name': '新店',
+            'address': '台北市中正區晉江街10號',
+            'phone': '02-1234-5678',
+            'lat': 25.03,
+            'lng': 121.52,
+            'rating': 4.5,
+            'user_ratings_total': 100,
+            'opening_hours': ['星期一: 09:00 – 18:00', '星期二: 09:00 – 18:00'],
+            'google_maps': 'https://maps.google.com/?cid=1',
+            'website': '無提供',
+            'photo_reference': 'ref',
+            'reviews': [],
+        }
+
+        with patch('line_bot.handlers.helpers.GoogleAPI.get_shop_detail', return_value=detail) as mock_detail, \
+             patch('line_bot.handlers.helpers.ApiUsageService.try_increment_detail_calls', return_value=True) as mock_quota, \
+             patch('line_bot.handlers.helpers.CafeAttributeMatcher.match_and_sync_attributes', return_value=False), \
+             patch('line_bot.handlers.postback_actions.reply_cafe_detail') as mock_reply:
+            handle_view_detail(mock_api, 'test_token', user, {'place_id': 'new_pid'})
+
+        mock_detail.assert_called_once_with('new_pid')
+        mock_quota.assert_called_once_with(user.id)
+        cafe = Cafe.objects.get(place_id='new_pid')
+        assert cafe.phone == '02-1234-5678'
+        assert cafe.opening_hours == {'星期一': '09:00 – 18:00', '星期二': '09:00 – 18:00'}
+        replied_info = mock_reply.call_args.args[2]
+        assert replied_info['place_id'] == 'new_pid'
+        assert replied_info['phone'] == '02-1234-5678'
+
 
 @pytest.mark.django_db
 class TestHandleRecentSearch:

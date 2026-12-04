@@ -8,6 +8,8 @@
 - Geocoding：地址含 LT-MISS 時回 ZERO_RESULTS（模擬查不到的地址）；其餘依地址結尾的編號回傳不同座標，
   讓每個地址對應到不同的 Nearby Search 快取 key
 - Nearby Search：固定回傳 seed 的 10 間店（lt_addr_00 ~ lt_addr_09）
+- Places API (New)：POST /v1/places:searchNearby 回傳同樣 10 間店（含營業時間與 photos[].name）；
+  GET /v1/places/{id}/photos/{ref}/media 回 photoUri，ref 以 expired_ 開頭時回 403
 - GET /__stats 回傳各端點被呼叫次數；POST /__reset 歸零
 """
 import json
@@ -26,6 +28,7 @@ GEOCODE_LATENCY = int(os.environ.get('GEOCODE_LATENCY_MS', '200')) / 1000
 NEARBY_LATENCY = int(os.environ.get('NEARBY_LATENCY_MS', '300')) / 1000
 NEARBY_PLACE_IDS = [f'lt_addr_{i:02d}' for i in range(10)]
 PUBLIC_BASE = os.environ.get('MOCK_PUBLIC_BASE', 'http://mock-external:8080')
+NEW_PHOTO_PATH = re.compile(r'^/v1/places/[^/]+/photos/(?P<ref>[^/]+)/media$')
 
 stats = Counter()
 stats_lock = threading.Lock()
@@ -116,6 +119,10 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == '/maps/api/place/photo':
             return self._photo(query)
 
+        new_photo = NEW_PHOTO_PATH.match(url.path)
+        if new_photo:
+            return self._new_photo(new_photo.group('ref'))
+
         if url.path.startswith('/image/'):
             count('google_photo_image')
             return self._send(200, b'\xff\xd8\xff', content_type='image/jpeg')
@@ -142,9 +149,41 @@ class Handler(BaseHTTPRequestHandler):
         count('google_photo_ok')
         return self._send(302, headers={'Location': f'{PUBLIC_BASE}/image/{reference}.jpg'})
 
+    def _new_photo(self, reference):
+        time.sleep(PHOTO_LATENCY)
+        if reference.startswith('expired_'):
+            count('google_photo_new_rejected')
+            return self._json(403, {'error': {'code': 403, 'status': 'PERMISSION_DENIED'}})
+        count('google_photo_new_ok')
+        return self._json(200, {'photoUri': f'{PUBLIC_BASE}/image/{reference}.jpg'})
+
+    def _nearby_new(self):
+        count('google_nearby_new')
+        time.sleep(NEARBY_LATENCY)
+        week = [f'{day}: 09:00 – 18:00' for day in ('星期一', '星期二', '星期三', '星期四', '星期五', '星期六')]
+        week.append('星期日: 休息')
+        return self._json(200, {
+            'places': [
+                {
+                    'id': pid,
+                    'displayName': {'text': f'LT 附近 {pid}', 'languageCode': 'zh-TW'},
+                    'formattedAddress': f'110台灣台北市信義區壓測路 {i} 號',
+                    'rating': 4.0 + i * 0.05,
+                    'userRatingCount': 100,
+                    'regularOpeningHours': {'weekdayDescriptions': week},
+                    'photos': [{'name': f'places/{pid}/photos/new_{pid}'}],
+                    'googleMapsUri': f'https://maps.google.com/?cid={i}',
+                }
+                for i, pid in enumerate(NEARBY_PLACE_IDS)
+            ],
+        })
+
     def do_POST(self):
         url = urlparse(self.path)
         self._drain_body()
+
+        if url.path == '/v1/places:searchNearby':
+            return self._nearby_new()
 
         if url.path == '/__reset':
             with stats_lock:

@@ -23,6 +23,29 @@ class GoogleAPI:
     BASE_URL = f'{MAPS_BASE_URL}/maps/api/place'
     PHOTO_URL = f'{BASE_URL}/photo'
     GEOCODE_URL = f'{MAPS_BASE_URL}/maps/api/geocode/json'
+    # Places API (New)；壓測時同樣以環境變數指向 mock server
+    PLACES_NEW_BASE_URL = config('GOOGLE_PLACES_NEW_BASE_URL', default='https://places.googleapis.com')
+
+    # Nearby 實作切換：legacy（舊版 nearbysearch）| new（Places API (New) searchNearby）
+    NEARBY_API_VERSIONS = ('legacy', 'new')
+    NEARBY_FIELD_MASK = ','.join([
+        'places.id',
+        'places.displayName',
+        'places.formattedAddress',
+        'places.rating',
+        'places.userRatingCount',
+        'places.regularOpeningHours.weekdayDescriptions',
+        'places.photos',
+        'places.googleMapsUri',
+    ])
+    NEARBY_RADIUS_METERS = 100
+    NEARBY_NEW_MAX_RESULTS = 20
+    NEARBY_RESULT_LIMIT = 10
+    PHOTO_MAX_WIDTH_PX = 400
+
+    # 貝葉斯平均所需參數
+    VOTE_THRESHOLD = 50  # C: 最小必須評分人數
+    AVERAGE_RATING = 4.0  # m: 假設的整體平均評分
 
     # 金鑰被拒或額度用盡時，所有店家的 Detail 都會失敗，暫停一段時間避免每間店都白打一次
     DETAIL_PAUSE_CACHE_KEY = 'google:places_detail:paused'
@@ -310,12 +333,42 @@ class GoogleAPI:
             raise OutOfServiceAreaError
 
         # 四捨五入到小數第 4 位（約 11 公尺），搜尋半徑 100 公尺，誤差可接受
+        # 新舊版回傳格式不同，快取 key 分開，切換或回滾時不會讀到另一種格式
+        if GoogleAPI._nearby_api_version() == 'new':
+            namespace, fetch = 'nearby_v2', GoogleAPI._fetch_nearby_new
+        else:
+            namespace, fetch = 'nearby', GoogleAPI._fetch_nearby
+
         return get_or_fetch(
-            make_key('nearby', f'{lat:.4f},{lng:.4f}'),
-            lambda: GoogleAPI._fetch_nearby(lat, lng),
+            make_key(namespace, f'{lat:.4f},{lng:.4f}'),
+            lambda: fetch(lat, lng),
             ttl=GoogleAPI.NEARBY_CACHE_TTL,
             empty_ttl=GoogleAPI.EMPTY_RESULT_CACHE_TTL,
         )
+
+    @staticmethod
+    def _nearby_api_version():
+        """每次呼叫時讀取，改環境變數重啟即可切換；未設定或無效值一律走 legacy"""
+        raw = config('NEARBY_API_VERSION', default='legacy')
+        value = (raw or '').strip().lower()
+        if value in GoogleAPI.NEARBY_API_VERSIONS:
+            return value
+        if value:
+            logger.warning(f'NEARBY_API_VERSION 設定值無效（{raw!r}），改用 legacy')
+        return 'legacy'
+
+    @staticmethod
+    def _weighted_rating(rating, n):
+        """
+        貝葉斯加權評分，新舊版 Nearby 共用：
+        (VOTE_THRESHOLD * AVERAGE_RATING + rating * n) / (VOTE_THRESHOLD + n)
+        沒有評分人數時直接使用平均評分
+        """
+        if rating is None:
+            rating = GoogleAPI.AVERAGE_RATING
+        if not n or n <= 0:
+            return GoogleAPI.AVERAGE_RATING
+        return (GoogleAPI.VOTE_THRESHOLD * GoogleAPI.AVERAGE_RATING + rating * n) / (GoogleAPI.VOTE_THRESHOLD + n)
 
     @staticmethod
     def _fetch_nearby(lat, lng):
@@ -355,26 +408,18 @@ class GoogleAPI:
         if status != 'OK' or not search_result.get('results'):
             return [], True
 
-        # 貝葉斯平均所需參數
-        VOTE_THRESHOLD = 50  # C: 最小必須評分人數
-        AVERAGE_RATING = 4.0  # m: 假設的整體平均評分
-
         results = search_result['results']
         weighted_rank = []
 
         for result in results:
-            rating = result.get('rating', AVERAGE_RATING)  # 無評分時設為平均
+            rating = result.get('rating', GoogleAPI.AVERAGE_RATING)  # 無評分時設為平均
             n = result.get('user_ratings_total', 0)  # 實際評分人數
 
             # 計算加權評分 (weighted_rating)
             # weighted_rating =
             # (VOTE_THRESHOLD(最少需要多少人評分) * AVERAGE_RATING(假設的整體平均評分數) + rating(實際評分) * N(實際評分人數)) / (VOTE_THRESHOLD(最少需要多少人評分) + N(實際評分人數)
-
-            if n > 0:
-                weighted_rating = (VOTE_THRESHOLD * AVERAGE_RATING + rating * n) / (VOTE_THRESHOLD + n)
-            else:
-                # 如果沒有評分數據，直接使用平均評分
-                weighted_rating = AVERAGE_RATING
+            # 沒有評分數據時直接使用平均評分
+            weighted_rating = GoogleAPI._weighted_rating(rating, n)
 
             """
             [{'place_id': 'ChIJrxF31rCrQjQRCIU4tfV7qbQ',
@@ -403,3 +448,158 @@ class GoogleAPI:
         ]
 
         return shops, True
+
+    @staticmethod
+    def _places_new_headers(field_mask=None):
+        headers = {'X-Goog-Api-Key': GoogleAPI.GOOGLE_API_KEY}
+        if field_mask:
+            headers['X-Goog-FieldMask'] = field_mask
+        return headers
+
+    @staticmethod
+    def _fetch_nearby_new(lat, lng):
+        """
+        Places API (New) searchNearby，一次取得列表卡片所需欄位
+
+        Returns:
+            tuple: (shops, cacheable)；每筆 shop 含舊版相同欄位與 summary；
+                   429 / 403 / 其他非 2xx / 逾時 / 連線失敗 / 非 JSON 時 cacheable=False
+        """
+        url = f'{GoogleAPI.PLACES_NEW_BASE_URL}/v1/places:searchNearby'
+        body = {
+            'includedTypes': ['cafe', 'coffee_shop'],
+            'maxResultCount': GoogleAPI.NEARBY_NEW_MAX_RESULTS,
+            'locationRestriction': {
+                'circle': {
+                    'center': {'latitude': lat, 'longitude': lng},
+                    'radius': GoogleAPI.NEARBY_RADIUS_METERS,
+                },
+            },
+            'languageCode': 'zh-TW',
+            'regionCode': 'TW',
+        }
+
+        try:
+            # API key 放 header，不出現在 URL，避免被記錄
+            response = requests.post(
+                url,
+                json=body,
+                headers=GoogleAPI._places_new_headers(GoogleAPI.NEARBY_FIELD_MASK),
+                timeout=5,
+            )
+        except Timeout:
+            logger.warning('新版 Nearby 請求逾時')
+            return [], False
+        except RequestException as e:
+            logger.warning(f'新版 Nearby 請求失敗: {type(e).__name__}')
+            return [], False
+
+        status_code = response.status_code
+        if status_code != 200:
+            error = GoogleAPI._safe_error_detail(response)
+            if status_code == 429:
+                logger.error(f'新版 Nearby 額度用盡 (HTTP 429, {error})')
+            elif status_code == 403:
+                logger.error(f'新版 Nearby 金鑰被拒或 Places API (New) 未啟用 (HTTP 403, {error})')
+            else:
+                logger.warning(f'新版 Nearby 回應非 200 (HTTP {status_code}, {error})')
+            return [], False
+
+        try:
+            payload = response.json()
+        except ValueError:
+            logger.warning('新版 Nearby 回應不是合法 JSON')
+            return [], False
+
+        places = payload.get('places') if isinstance(payload, dict) else None
+        if not places:
+            return [], True
+
+        shops = []
+        for place in places:
+            summary = GoogleAPI._to_summary(place)
+            if not summary:
+                continue
+            shops.append({
+                'place_id': summary['place_id'],
+                'name': summary['name'],
+                'rating': summary['rating'],
+                'weighted_rating': GoogleAPI._weighted_rating(summary['rating'], summary['user_ratings_total']),
+                'summary': summary,
+            })
+
+        # sorted 為穩定排序，同分時維持 Google 回傳順序
+        shops.sort(key=lambda shop: shop['weighted_rating'], reverse=True)
+        return shops[:GoogleAPI.NEARBY_RESULT_LIMIT], True
+
+    @staticmethod
+    def _to_summary(place):
+        """將新版 place 轉成與 Cafe.to_dict() 對齊的列表摘要；缺少 id 回傳 None"""
+        place_id = place.get('id') if isinstance(place, dict) else None
+        if not place_id:
+            return None
+
+        display_name = place.get('displayName') or {}
+        opening_hours = (place.get('regularOpeningHours') or {}).get('weekdayDescriptions') or []
+        photos = place.get('photos') or []
+        photo_name = (photos[0].get('name') or '') if photos else ''
+
+        return {
+            'place_id': place_id,
+            'name': display_name.get('text'),
+            'address': GoogleAPI._clean_taiwan_address(place.get('formattedAddress') or ''),
+            'rating': place.get('rating'),
+            'user_ratings_total': place.get('userRatingCount') or 0,
+            'opening_hours': list(opening_hours),
+            'google_maps': place.get('googleMapsUri') or '',
+            'photo_name': photo_name,
+            'is_summary': True,
+        }
+
+    @staticmethod
+    def _safe_error_detail(response):
+        """取出新版錯誤回應的 status / message 供 log 使用；不含 request 與 header"""
+        try:
+            error = (response.json() or {}).get('error') or {}
+        except (ValueError, AttributeError):
+            return 'error: 無法解析'
+        return f"status: {error.get('status')}, message: {error.get('message')}"
+
+    @staticmethod
+    def resolve_new_photo_uri(photo_name):
+        """
+        以新版 Place Photos 取得圖片網址（skipHttpRedirect=true 回傳 JSON 的 photoUri）
+
+        Returns:
+            str | None: 圖片網址；任何失敗回傳 None，預設圖由呼叫端決定
+        """
+        if not photo_name:
+            return None
+
+        url = f'{GoogleAPI.PLACES_NEW_BASE_URL}/v1/{photo_name}/media'
+        try:
+            response = requests.get(
+                url,
+                params={'maxWidthPx': GoogleAPI.PHOTO_MAX_WIDTH_PX, 'skipHttpRedirect': 'true'},
+                headers=GoogleAPI._places_new_headers(),
+                # (connect, read)：與舊版照片解析相同
+                timeout=(2, 4),
+            )
+        except RequestException as e:
+            logger.warning(f'新版照片解析失敗 (photo: {photo_name}): {type(e).__name__}')
+            return None
+
+        if response.status_code != 200:
+            logger.warning(f'新版照片解析非 200 (HTTP {response.status_code}, photo: {photo_name})')
+            return None
+
+        try:
+            photo_uri = (response.json() or {}).get('photoUri')
+        except (ValueError, AttributeError):
+            logger.warning(f'新版照片回應不是合法 JSON (photo: {photo_name})')
+            return None
+
+        if not photo_uri:
+            logger.warning(f'新版照片回應缺少 photoUri (photo: {photo_name})')
+            return None
+        return photo_uri

@@ -58,6 +58,8 @@ services:
       - CELERY_BROKER_URL=redis://redis:6379/3
       # 外部服務全部指向 mock；金鑰一律為假值，即使有請求漏到真的 Google / LINE 也只會被拒絕、不會計費或推播
       - GOOGLE_MAPS_BASE_URL=http://mock-external:8080
+      - GOOGLE_PLACES_NEW_BASE_URL=http://mock-external:8080
+      - NEARBY_API_VERSION=${NEARBY_API_VERSION:-legacy}
       - GOOGLE_API_KEY=loadtest-fake-key
       - LINE_API_HOST=http://mock-external:8080
       - LINE_CHANNEL_ACCESS_TOKEN=loadtest-fake-token

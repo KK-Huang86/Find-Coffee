@@ -17,6 +17,7 @@ from line_bot.builders.postback import PostbackBuilder
 
 from cafe.models import Cafe
 from cafe.services.cafe_refresh import is_cafe_stale, refresh_cafe_now
+from integrations.google.api import GoogleAPI
 
 logger = logging.getLogger(__name__)
 
@@ -75,11 +76,18 @@ class LineMessageBuilder:
         )
 
     @staticmethod
+    def _resolve_photo_url(info):
+        """Nearby 摘要店家走新版照片 API（沒有 Cafe，不觸發 S3 上傳）；其餘沿用 get_photo_url"""
+        if info.get('is_summary'):
+            return GoogleAPI.resolve_new_photo_uri(info.get('photo_name')) or FlexMessageBuilder.DEFAULT_PHOTO_URL
+        return FlexMessageBuilder.get_photo_url(info, allow_sync_resolve=True)
+
+    @staticmethod
     def _resolve_photo_urls_concurrently(infos):
         """平行解析多筆店家照片，回傳 {place_id: photo_url}；失敗的店家回退預設圖"""
         return LineMessageBuilder._run_concurrently(
             infos,
-            worker=lambda info: FlexMessageBuilder.get_photo_url(info, allow_sync_resolve=True),
+            worker=LineMessageBuilder._resolve_photo_url,
             key=lambda info: info['place_id'],
             fallback=lambda info: FlexMessageBuilder.DEFAULT_PHOTO_URL,
             error_label='平行解析照片 URL 失敗',
@@ -173,6 +181,9 @@ class LineMessageBuilder:
 
                 if place_id in cached_cafes:
                     info_d = cached_cafes[place_id]
+                elif shop.get('summary'):
+                    # Nearby 摘要已足夠組列表卡片：不打 Places Detail、不建檔、不扣額度，點「選擇這間」才取完整資料
+                    info_d = shop['summary']
                 else:
                     info_d, _ = LineMessageBuilder._get_or_create_shop_info(place_id, user.id)
 
